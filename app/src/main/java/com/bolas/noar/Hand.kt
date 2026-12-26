@@ -6,6 +6,7 @@ import android.media.Image
 import com.google.ar.core.Camera
 import com.google.mediapipe.framework.image.BitmapImageBuilder
 import com.google.mediapipe.tasks.core.BaseOptions
+import com.google.mediapipe.tasks.core.Delegate
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
 import java.io.ByteArrayOutputStream
@@ -16,25 +17,42 @@ import kotlin.math.hypot
 class Hand(val points: Array<FloatArray>, val gap: Float, val z: Float, val time: Long)
 
 /** Roda o rastreamento em uma linha separada do desenho. */
-class Tracker(context: Context) {
+class Tracker(private val context: Context) {
     private val worker = Executors.newSingleThreadExecutor()
     @Volatile var busy = false
     @Volatile var result: Hand? = null
     private var seen = 0
     private var lastSeen = 0L
+
+    // tenta a placa de vídeo; se não der, usa o processador
     private val model: HandLandmarker by lazy {
-        HandLandmarker.createFromOptions(context, HandLandmarker.HandLandmarkerOptions.builder()
-            .setBaseOptions(BaseOptions.builder().setModelAssetPath("hand_landmarker.task").build())
+        runCatching { create(Delegate.GPU) }.getOrElse { create(Delegate.CPU) }
+    }
+
+    private fun create(delegate: Delegate) = HandLandmarker.createFromOptions(context,
+        HandLandmarker.HandLandmarkerOptions.builder()
+            .setBaseOptions(BaseOptions.builder().setModelAssetPath("hand_landmarker.task").setDelegate(delegate).build())
             .setRunningMode(RunningMode.VIDEO).setNumHands(1)
             .setMinHandDetectionConfidence(0.75f).setMinHandPresenceConfidence(0.4f)
             .setMinTrackingConfidence(0.4f).build())
+
+    private fun copy(plane: Image.Plane): ByteArray {
+        val b = plane.buffer
+        return ByteArray(b.remaining()).also { b.get(it) }
     }
 
     fun submit(image: Image, camera: Camera, time: Long) {
         busy = true
         val w = image.width
         val h = image.height
-        val nv21 = toNv21(image)
+        // cópia em bloco, bem rápida; o resto é feito na outra linha
+        val (py, pu, pv) = image.planes
+        val y = copy(py)
+        val u = copy(pu)
+        val v = copy(pv)
+        val yRow = py.rowStride
+        val uvRow = pu.rowStride
+        val uvStep = pu.pixelStride
         // guarda onde o celular estava no momento da foto
         val pose = camera.pose
         val focal = camera.imageIntrinsics.focalLength
@@ -42,6 +60,14 @@ class Tracker(context: Context) {
         val size = camera.imageIntrinsics.imageDimensions
         worker.execute {
             try {
+                val nv21 = ByteArray(w * h * 3 / 2)
+                for (row in 0 until h) System.arraycopy(y, row * yRow, nv21, row * w, w)
+                var n = w * h
+                for (row in 0 until h / 2) for (col in 0 until w / 2) {
+                    val i = row * uvRow + col * uvStep
+                    nv21[n++] = v[i]
+                    nv21[n++] = u[i]
+                }
                 val jpg = ByteArrayOutputStream()
                 YuvImage(nv21, ImageFormat.NV21, w, h, null).compressToJpeg(Rect(0, 0, w, h), 90, jpg)
                 val raw = BitmapFactory.decodeByteArray(jpg.toByteArray(), 0, jpg.size())
@@ -70,8 +96,8 @@ class Tracker(context: Context) {
                     val d = z + wl[i].z() - wl[0].z()
                     // desfaz a rotação de 90 graus
                     val x = lm[i].y() * size[0]
-                    val y = (1 - lm[i].x()) * size[1]
-                    pose.transformPoint(floatArrayOf((x - center[0]) * d / focal[0], -(y - center[1]) * d / focal[1], -d))
+                    val yy = (1 - lm[i].x()) * size[1]
+                    pose.transformPoint(floatArrayOf((x - center[0]) * d / focal[0], -(yy - center[1]) * d / focal[1], -d))
                 }
                 val dx = wl[4].x() - wl[8].x()
                 val dy = wl[4].y() - wl[8].y()
@@ -81,21 +107,5 @@ class Tracker(context: Context) {
                 busy = false
             }
         }
-    }
-
-    private fun toNv21(image: Image): ByteArray {
-        val w = image.width
-        val h = image.height
-        val out = ByteArray(w * h * 3 / 2)
-        var n = 0
-        val y = image.planes[0]
-        for (row in 0 until h) for (col in 0 until w) out[n++] = y.buffer.get(row * y.rowStride + col * y.pixelStride)
-        val u = image.planes[1]
-        val v = image.planes[2]
-        for (row in 0 until h / 2) for (col in 0 until w / 2) {
-            out[n++] = v.buffer.get(row * v.rowStride + col * v.pixelStride)
-            out[n++] = u.buffer.get(row * u.rowStride + col * u.pixelStride)
-        }
-        return out
     }
 }
