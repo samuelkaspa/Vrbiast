@@ -147,10 +147,12 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
             smooth = null; pinch = false
             say("Não vejo a mão. Mostre ela inteira, com boa luz.")
         } else {
-            // interpolação: desliza até a posição nova em vez de saltar
-            val k = 1f - exp(-step / 60f)
             val pts = smooth ?: Array(21) { hand.points[it].copyOf() }.also { smooth = it }
-            for (i in 0 until 21) for (a in 0..2) pts[i][a] += (hand.points[i][a] - pts[i][a]) * k
+            for (i in 0 until 21) {
+                // tremida pequena: suaviza muito; movimento grande: segue rápido
+                val k = 1f - exp(-step / if (distance(hand.points[i], pts[i]) < 0.02f) 200f else 60f)
+                for (a in 0..2) pts[i][a] += (hand.points[i][a] - pts[i][a]) * k
+            }
             interact(s, hand, pts, camera.pose.translation, now)
             pts.forEachIndexed { i, p ->
                 if (i == 8) draw.ball(vp, p, 0.012f, 0f, 1f, 0.27f) else draw.ball(vp, p, 0.006f, 1f, 1f, 1f)
