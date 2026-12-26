@@ -3,7 +3,9 @@ package com.bolas.noar
 import android.content.Context
 import android.graphics.*
 import android.media.Image
-import com.google.ar.core.Camera
+import android.opengl.Matrix as GLMatrix
+import com.google.ar.core.Coordinates2d
+import com.google.ar.core.Frame
 import com.google.mediapipe.framework.image.BitmapImageBuilder
 import com.google.mediapipe.tasks.core.BaseOptions
 import com.google.mediapipe.tasks.core.Delegate
@@ -41,11 +43,10 @@ class Tracker(private val context: Context) {
         return ByteArray(b.remaining()).also { b.get(it) }
     }
 
-    fun submit(image: Image, camera: Camera, time: Long) {
+    fun submit(image: Image, frame: Frame, time: Long) {
         busy = true
         val w = image.width
         val h = image.height
-        // cópia em bloco, bem rápida; o resto é feito na outra linha
         val (py, pu, pv) = image.planes
         val y = copy(py)
         val u = copy(pu)
@@ -53,11 +54,23 @@ class Tracker(private val context: Context) {
         val yRow = py.rowStride
         val uvRow = pu.rowStride
         val uvStep = pu.pixelStride
-        // guarda onde o celular estava no momento da foto
-        val pose = camera.pose
-        val focal = camera.imageIntrinsics.focalLength
-        val center = camera.imageIntrinsics.principalPoint
-        val size = camera.imageIntrinsics.imageDimensions
+
+        // onde três cantos da imagem aparecem na tela
+        val camera = frame.camera
+        val corners = buffer(floatArrayOf(0f, 0f, w.toFloat(), 0f, 0f, h.toFloat()))
+        val onScreen = buffer(FloatArray(6))
+        frame.transformCoordinates2d(Coordinates2d.IMAGE_PIXELS, corners,
+            Coordinates2d.OPENGL_NORMALIZED_DEVICE_COORDINATES, onScreen)
+        val s = FloatArray(6) { onScreen.get(it) }
+        // mesmas matrizes usadas para desenhar, no momento da foto
+        val proj = FloatArray(16)
+        camera.getProjectionMatrix(proj, 0, 0.01f, 20f)
+        val view = FloatArray(16)
+        camera.getViewMatrix(view, 0)
+        val toWorld = FloatArray(16)
+        GLMatrix.invertM(toWorld, 0, view, 0)
+        val focal = camera.imageIntrinsics.focalLength[0] * w / camera.imageIntrinsics.imageDimensions[0]
+
         worker.execute {
             try {
                 val nv21 = ByteArray(w * h * 3 / 2)
@@ -85,10 +98,8 @@ class Tracker(private val context: Context) {
                     px += hypot((lm[i].x() - lm[j].x()) * h, (lm[i].y() - lm[j].y()) * w)
                     m += hypot(wl[i].x() - wl[j].x(), wl[i].y() - wl[j].y())
                 }
-                val sx = size[0].toFloat() / w
-                val medida = focal[0] / sx * m / px
+                val medida = focal * m / px
                 val antes = result
-                // a distância muda aos poucos, para a mão não inchar e encolher
                 val z = if (antes != null && time - antes.time < 450) antes.z * 0.8f + medida * 0.2f else medida
                 if (time - lastSeen > 450) {       // ao procurar: ignora o que está longe
                     seen = if (z < 0.75f) seen + 1 else 0
@@ -97,10 +108,17 @@ class Tracker(private val context: Context) {
                 lastSeen = time
                 val points = Array(21) { i ->
                     val d = z + wl[i].z() - wl[0].z()
-                    // desfaz a rotação de 90 graus
-                    val x = lm[i].y() * size[0]
-                    val yy = (1 - lm[i].x()) * size[1]
-                    pose.transformPoint(floatArrayOf((x - center[0]) * d / focal[0], -(yy - center[1]) * d / focal[1], -d))
+                    // desfaz a rotação: posição na imagem original (0 a 1)
+                    val ix = lm[i].y()
+                    val iy = 1 - lm[i].x()
+                    // imagem -> tela
+                    val nx = s[0] + ix * (s[2] - s[0]) + iy * (s[4] - s[0])
+                    val ny = s[1] + ix * (s[3] - s[1]) + iy * (s[5] - s[1])
+                    // tela + distância -> ambiente
+                    val local = floatArrayOf((nx + proj[8]) * d / proj[0], (ny + proj[9]) * d / proj[5], -d, 1f)
+                    val world = FloatArray(4)
+                    GLMatrix.multiplyMV(world, 0, toWorld, 0, local, 0)
+                    floatArrayOf(world[0], world[1], world[2])
                 }
                 val dx = wl[4].x() - wl[8].x()
                 val dy = wl[4].y() - wl[8].y()
