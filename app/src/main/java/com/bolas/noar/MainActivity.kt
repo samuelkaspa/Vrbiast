@@ -125,7 +125,7 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
 
         val now = SystemClock.uptimeMillis()
         if (!tracker.busy) {
-            try { frame.acquireCameraImage().use { tracker.submit(it, camera, now) } }
+            try { frame.acquireCameraImage().use { tracker.submit(it, frame, now) } }
             catch (e: Exception) { /* imagem ainda não disponível */ }
         }
 
