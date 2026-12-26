@@ -86,7 +86,10 @@ class Tracker(private val context: Context) {
                     m += hypot(wl[i].x() - wl[j].x(), wl[i].y() - wl[j].y())
                 }
                 val sx = size[0].toFloat() / w
-                val z = focal[0] / sx * m / px
+                val medida = focal[0] / sx * m / px
+                val antes = result
+                // a distância muda aos poucos, para a mão não inchar e encolher
+                val z = if (antes != null && time - antes.time < 450) antes.z * 0.8f + medida * 0.2f else medida
                 if (time - lastSeen > 450) {       // ao procurar: ignora o que está longe
                     seen = if (z < 0.75f) seen + 1 else 0
                     if (seen < 2) return@execute
